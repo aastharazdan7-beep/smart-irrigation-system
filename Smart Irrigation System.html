@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Irrigation System</title>
+<meta name="claude:search" content="A smart irrigation simulator for four plants. Adjust soil sensor readings and watch each pump start or stop, with the moisture calculation, graphs and logs.">
+<style>
+:root{--bg:#eef3ec;--card:#fff;--ink:#17301f;--mute:#56695c;--leaf:#236b43;--water:#1a73b5;--soil:#8a5a33;--line:#d3ded2}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101c15;--card:#18281e;--ink:#e6f0e7;--mute:#9fb3a5;--leaf:#6fc48f;--water:#62b5ee;--soil:#c99468;--line:#2c4134}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+header,main,footer{max-width:1100px;margin:auto;padding:20px 16px}
+h1{font:700 2rem/1.2 Georgia,serif;margin:0 0 4px}
+h2{font:700 1.25rem Georgia,serif;margin:0}
+p{margin:4px 0;color:var(--mute)}
+button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+button{cursor:pointer}button:hover{border-color:var(--leaf)}
+input[type=number]{width:90px}input[type=range]{width:100%;padding:0}
+#grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
+article{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
+.top{display:flex;gap:16px}
+.pot{position:relative;width:90px;height:120px;flex:none;border:3px solid var(--soil);border-radius:8px 8px 28px 28px;overflow:hidden}
+.fill{position:absolute;bottom:0;width:100%;background:var(--water);opacity:.35;transition:height .5s}
+.pct{position:absolute;inset:0;display:grid;place-items:center;font:700 1.4rem Georgia,serif}
+.pump.on{color:var(--water);font-weight:700}
+.calc{border-left:3px solid var(--leaf);padding:4px 10px;overflow-wrap:anywhere}
+svg{width:100%;height:90px;border-bottom:1px solid var(--line)}
+summary{cursor:pointer}ul{padding-left:18px;color:var(--mute);font-size:13px}
+</style>
+</head>
+<body>
+<header>
+<h1>Smart Irrigation System</h1>
+<p>Keeps four plants within their moisture range by starting and stopping each pump.</p>
+<div class="row"><button id="serial" hidden></button><span id="conn">Preview: readings are simulated. To connect an ESP32, run the downloaded files.</span></div>
+</header>
+<main id="grid"></main>
+<footer>
+<h2>How moisture is calculated</h2>
+<p>moisture % = (dry value − raw value) ÷ (dry value − wet value) × 100</p>
+<p>The pump starts below the minimum and stops at the midpoint of the range (hysteresis). This is a relative level from sensor calibration, not the soil's true water content.</p>
+</footer>
+<script>
+const MAX_RUN = 60000;   // pump safety cut-off (ms)
+const STALE = 5000;      // sensor silence before pump stops (ms)
+
+const plants = [['Tulsi',40,60],['Aloe Vera',15,30],['Money Plant',40,65],['Tomato',55,75]]
+  .map(([name,min,max], i) => ({ id:i+1, name, min, max, dry:3200, wet:1400, raw:2300,
+    source:'sim', auto:true, pump:false, pct:null, buf:[], history:[], log:[],
+    since:0, seen:0, locked:false, why:'' }));
+
+// Saved settings survive a page reload
+try {
+  const saved = JSON.parse(localStorage.getItem('irrigation')) || [];
+  saved.forEach((s,i) => Object.assign(plants[i], s));
+} catch (e) {}
+const save = () => { try {
+  localStorage.setItem('irrigation', JSON.stringify(plants.map(({min,max,dry,wet}) => ({min,max,dry,wet}))));
+} catch (e) {} };
+
+// Returns null for a faulty sensor (reading far outside calibration)
+function moisture(raw, dry, wet) {
+  if (!Number.isFinite(raw) || dry === wet) return null;
+  const margin = Math.abs(dry - wet) * 0.15;
+  if (raw < Math.min(dry,wet) - margin || raw > Math.max(dry,wet) + margin) return null;
+  return Math.min(100, Math.max(0, (dry - raw) / (dry - wet) * 100));
+}
+
+function setPump(p, on) {
+  if (p.pump === on) return;
+  p.pump = on;
+  p.since = Date.now();
+  p.log.unshift(`${new Date().toLocaleTimeString()}: pump ${on?'started':'stopped'} at ${p.pct === null ? 'unknown' : p.pct.toFixed(1)+'%'}`);
+  p.log.length = Math.min(p.log.length, 8);
+}
+
+// Decide the pump state for one plant
+function control(p) {
+  const target = (p.min + p.max) / 2;
+  let on = p.pump;
+  if (p.pct === null) { on = false; p.why = 'Sensor fault or no reading, so the pump is off.'; }
+  else if (p.source === 'sensor' && Date.now() - p.seen > STALE) { on = false; p.why = 'No recent sensor data, so the pump is off.'; }
+  else if (p.locked) { on = false; p.why = 'Maximum run time reached. Check water and pipes, then press Reset.'; }
+  else if (p.pct >= p.max) { on = false; p.why = `At or above ${p.max}%: too wet to irrigate.`; }
+  else if (!p.auto) p.why = `Manual control: pump is ${on?'on':'off'}.`;
+  else {
+    if (p.pct < p.min) on = true;
+    else if (p.pct >= target) on = false;
+    p.why = on ? `Irrigating until ${target}%.` : `No water needed. Starts below ${p.min}%.`;
+  }
+  if (on && p.pump && Date.now() - p.since > MAX_RUN) { on = false; p.locked = true; p.why = 'Maximum run time reached. Check water and pipes, then press Reset.'; }
+  setPump(p, on);
+}
+
+// Every input (sensor, manual, simulation) goes through here
+function reading(p, raw) {
+  p.raw = raw;
+  if (p.source === 'sensor') { p.seen = Date.now(); p.buf = [...p.buf, raw].slice(-5); }
+  else p.buf = [raw];
+  const avg = p.buf.reduce((a,b) => a+b, 0) / p.buf.length;
+  p.avg = avg;
+  p.pct = moisture(raw, p.dry, p.wet) === null ? null : moisture(avg, p.dry, p.wet);
+  control(p);
+  draw(p);
+}
+
+const grid = document.getElementById('grid');
+plants.forEach(p => {
+  const el = document.createElement('article');
+  el.innerHTML = `
+  <div class="top">
+    <div class="pot"><div class="fill"></div><div class="pct"></div></div>
+    <div><h2>${p.name}</h2><div class="status"></div><div class="pump"></div><p class="why"></p></div>
+  </div>
+  <div class="row">
+    <label>Input <select data-k="source"><option value="sim">Simulation</option><option value="manual">Manual</option><option value="sensor">Sensor</option></select></label>
+    <label><input type="checkbox" data-k="auto" checked> Auto</label>
+    <button data-a="toggle">Pump on/off</button><button data-a="reset">Reset</button>
+  </div>
+  <label>Raw sensor value (0–4095)
+    <input type="range" data-k="raw" min="0" max="4095"></label>
+  <div class="row"><input type="number" data-k="rawbox" min="0" max="4095" aria-label="Exact raw value">
+    <button data-a="dryout">Dry out</button><button data-a="rain">Rain</button></div>
+  <div class="calc"></div>
+  <svg viewBox="0 0 300 100" preserveAspectRatio="none" role="img" aria-label="Moisture history with minimum and maximum lines"></svg>
+  <details><summary>Settings and calibration</summary>
+    <div class="row">${['min','max','dry','wet'].map(k => `<label>${k} <input type="number" data-k="${k}" value="${p[k]}"></label>`).join('')}</div>
+    <div class="row"><button data-a="capdry">Capture dry reading</button><button data-a="capwet">Capture wet reading</button></div>
+  </details>
+  <details><summary>Irrigation log</summary><ul></ul></details>`;
+  grid.append(el);
+  p.el = el;
+
+  el.addEventListener('input', e => {
+    const k = e.target.dataset.k;
+    if (k === 'raw' || k === 'rawbox') {
+      if (e.target.value === '') return;
+      p.source = 'manual'; reading(p, +e.target.value);
+    }
+  });
+  el.addEventListener('change', e => {
+    const k = e.target.dataset.k;
+    if (k === 'source') { p.source = e.target.value; p.buf = []; if (p.source === 'sensor') { p.pct = null; p.seen = 0; } }
+    else if (k === 'auto') p.auto = e.target.checked;
+    else if (['min','max','dry','wet'].includes(k)) {
+      const next = { ...p, [k]: +e.target.value };
+      if (e.target.value === '' || next.min >= next.max || next.min < 0 || next.max > 100 || next.dry === next.wet) {
+        el.querySelector('.why').textContent = 'Use 0 ≤ min < max ≤ 100, and different dry and wet values.';
+        e.target.value = p[k]; return;
+      }
+      p[k] = next[k]; save();
+    } else return;
+    if (p.source !== 'sensor') reading(p, p.raw); else { control(p); draw(p); }
+  });
+  el.addEventListener('click', e => {
+    const a = e.target.dataset.a;
+    if (!a) return;
+    if (a === 'toggle') { p.auto = false; setPump(p, !p.pump); }
+    if (a === 'reset') p.locked = false;
+    if (a === 'capdry' || a === 'capwet') {
+      const k = a === 'capdry' ? 'dry' : 'wet', other = k === 'dry' ? p.wet : p.dry;
+      if (p.raw === other) { p.why = 'Dry and wet values must differ.'; q0(el, p); return; }
+      p[k] = p.raw; el.querySelector(`[data-k=${k}]`).value = p.raw; save();
+    }
+    if (a === 'dryout' || a === 'rain') { p.source = 'manual'; return reading(p, a === 'rain' ? p.wet : p.dry); }
+    control(p); draw(p);
+  });
+});
+
+function q0(el, p) { el.querySelector('.why').textContent = p.why; }
+function draw(p) {
+  const q = s => p.el.querySelector(s), v = p.pct;
+  q('.fill').style.height = (v ?? 0) + '%';
+  q('.pct').textContent = v === null ? '—' : v.toFixed(0) + '%';
+  q('.status').textContent = v === null ? '⚠ No valid reading' : v < p.min ? '🍂 Dry' : v > p.max ? '💧 Wet' : '✅ Optimal';
+  q('.pump').textContent = p.pump ? '🚿 Pump on' : 'Pump off';
+  q('.pump').classList.toggle('on', p.pump);
+  q('.why').textContent = p.why;
+  q('[data-k=source]').value = p.source;
+  q('[data-k=auto]').checked = p.auto;
+  q('[data-k=raw]').value = p.raw;
+  if (document.activeElement !== q('[data-k=rawbox]')) q('[data-k=rawbox]').value = Math.round(p.raw);
+  q('.calc').textContent = v === null ? `Raw ${p.raw}: cannot calculate.` :
+    `(${p.dry} − ${p.avg.toFixed(0)}) ÷ (${p.dry} − ${p.wet}) × 100 = ${v.toFixed(1)}% (limited to 0–100). Range ${p.min}–${p.max}%. Source: ${p.source === 'sim' ? 'simulated' : p.source}.`;
+  const line = (y, c) => `<line x1="0" x2="300" y1="${100-y}" y2="${100-y}" stroke="var(${c})" stroke-dasharray="4"/>`;
+  q('svg').innerHTML = line(p.min,'--soil') + line(p.max,'--leaf') +
+    `<polyline fill="none" stroke="var(--water)" stroke-width="2" points="${p.history.map((h,i) => `${i*5},${100-h}`).join(' ')}"/>`;
+  q('ul').innerHTML = p.log.map(t => `<li>${t}</li>`).join('') || '<li>No irrigation yet.</li>';
+}
+
+// ---- ESP32 over USB (Web Serial: Chrome or Edge on a computer) ----
+let writer = null;
+document.getElementById('serial').onclick = async () => {
+  const conn = document.getElementById('conn');
+  if (!navigator.serial) return conn.textContent = 'Use Chrome or Edge on a computer to connect a board.';
+  if (writer) return;
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    writer = port.writable.getWriter();
+    plants.forEach(p => { p.source = 'sensor'; p.pct = null; p.buf = []; control(p); draw(p); });
+    conn.textContent = 'Board connected.';
+    const reader = port.readable.getReader(), decoder = new TextDecoder();
+    let text = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream:true });
+      const lines = text.split('\n'); text = lines.pop();
+      lines.forEach(l => {
+        const m = l.trim().match(/^([1-4]),(\d+)$/);
+        if (m && plants[m[1]-1].source === 'sensor') reading(plants[m[1]-1], +m[2]);
+      });
+    }
+  } catch (e) { conn.textContent = 'Board disconnected or unavailable. Reload the page to reconnect.'; writer = null; }
+};
+
+// Once a second: simulate, apply safety rules, record history, command pumps
+setInterval(() => {
+  plants.forEach(p => {
+    if (p.source === 'sim') {
+      const span = p.dry - p.wet;
+      const raw = p.raw + span * (p.pump ? -0.03 : 0.008);
+      reading(p, Math.round(Math.min(Math.max(p.dry,p.wet), Math.max(Math.min(p.dry,p.wet), raw))));
+    } else { control(p); draw(p); }
+    if (p.pct !== null) p.history = [...p.history, p.pct].slice(-61);
+    if (writer) writer.write(new TextEncoder().encode(`${p.id},${p.source === 'sensor' && p.pump ? 1 : 0}\n`)).catch(() => {});
+  });
+}, 1000);
+plants.forEach(p => reading(p, p.raw));
+</script>
+</body>
+</html>
